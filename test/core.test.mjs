@@ -1028,6 +1028,25 @@ test('personal Cloud Code quota maps Cockpit summary buckets and uploads them on
   }
 });
 
+test('Windows quota lookups do not show a PowerShell window', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-family-hidden-powershell-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ps = join(dir, 'powershell.exe');
+  writeFileSync(ps, '');
+
+  const calls = [];
+  const result = readAntigravitySystemCredentialSecret({
+    platform: 'win32',
+    env: { SystemRoot: dir, PATH: dir },
+    execFileSyncFn: (bin, _args, { windowsHide }) => {
+      calls.push({ bin, windowsHide });
+      return 'mock-result';
+    },
+  });
+  assert.equal(result, 'mock-result');
+  assert.deepEqual(calls, [{ bin: ps, windowsHide: true }]);
+});
+
 test('Desktop-IDE-only members refresh quota from the OS keychain using the embedded Antigravity client secret (no agy CLI, no token file)', async () => {
   const fakeHome = join(tmpdir(), `agy-family-keyring-${Date.now()}`);
   mkdirSync(join(fakeHome, '.gemini'), { recursive: true });

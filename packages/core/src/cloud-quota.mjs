@@ -65,7 +65,12 @@ export function readAntigravitySystemCredentialSecret({
 } = {}) {
   const run = (bin, args) =>
     String(
-      execFileSyncFn(bin, args, { encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'ignore'] }) || '',
+      execFileSyncFn(bin, args, {
+        encoding: 'utf8',
+        timeout: 15_000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: platform === 'win32',
+      }) || '',
     ).trim();
   try {
     if (platform === 'darwin') {
