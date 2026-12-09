@@ -24,12 +24,12 @@
   "author": "xy-tuoren",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/xy-tuoren/agy-family.git"
+    "url": "git+https://github.com/lijing6006/agy-family.git"
   },
   "bugs": {
-    "url": "https://github.com/xy-tuoren/agy-family/issues"
+    "url": "https://github.com/lijing6006/agy-family/issues"
   },
-  "homepage": "https://github.com/xy-tuoren/agy-family#readme",
+  "homepage": "https://github.com/lijing6006/agy-family#readme",
   "keywords": [
     "antigravity",
     "google-one",

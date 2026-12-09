@@ -15,7 +15,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8900);
 const DATA_DIR = process.env.DATA_DIR || '/data';
 const BASE_DOMAIN = process.env.BASE_DOMAIN || 'hub.jingrouer.top';
-const INSTANCE_IMAGE = process.env.INSTANCE_IMAGE || 'ghcr.io/xy-tuoren/agy-family:latest';
+const INSTANCE_IMAGE = process.env.INSTANCE_IMAGE || 'agy-family-jing:latest';
 const INSTANCE_PORT_START = Number(process.env.INSTANCE_PORT_START || 8811);
 const MAX_GROUPS = Number(process.env.MAX_GROUPS || 20);
 const ONE_GROUP_PER_USER = process.env.ONE_GROUP_PER_USER !== '0';
@@ -105,12 +105,12 @@ function startSession(res, userId, req) {
   const tok = randomBytes(32).toString('hex');
   db.prepare('INSERT INTO sessions (token_hash, user_id, created_at) VALUES (?, ?, ?)').run(sha256(tok), userId, now());
   const secure = (req.headers['x-forwarded-proto'] || '') === 'https' ? '; Secure' : '';
-  res.setHeader('Set-Cookie', `pf_session=${tok}; HttpOnly; Path=/; SameSite=Lax; Max-Age=2592000${secure}`);
+  res.setHeader('Set-Cookie', `pf_session=${tok}; HttpOnly; Path=/; Domain=${BASE_DOMAIN}; SameSite=Lax; Max-Age=2592000${secure}`);
 }
 function endSession(req, res) {
   const tok = parseCookies(req).pf_session;
   if (tok) db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256(tok));
-  res.setHeader('Set-Cookie', 'pf_session=; HttpOnly; Path=/; Max-Age=0');
+  res.setHeader('Set-Cookie', `pf_session=; HttpOnly; Path=/; Domain=${BASE_DOMAIN}; Max-Age=0`);
 }
 
 function readBody(req) {
@@ -256,14 +256,53 @@ async function instanceMemberCount(group) {
   return null;
 }
 
+// 把请求代理到某个组的实例（board 子域名用：所有人同一个地址，登录后按所选组看自己的看板）
+function proxyToInstance(req, res, group) {
+  const headers = { ...req.headers, host: `${group.slug}.${BASE_DOMAIN}` };
+  delete headers['accept-encoding'];
+  const up = http.request(
+    { hostname: '127.0.0.1', port: group.port, path: req.url, method: req.method, headers },
+    (ur) => {
+      res.writeHead(ur.statusCode || 502, ur.headers);
+      ur.pipe(res);
+    },
+  );
+  up.on('error', () => {
+    if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('instance unavailable');
+  });
+  req.pipe(up);
+}
+
 // ---------- caddy ----------
 function regenCaddy() {
   const groups = db.prepare('SELECT slug, port FROM groups ORDER BY id').all();
-  const body =
-    groups
-      .map((g) => `${g.slug}.${BASE_DOMAIN} {\n    tls internal\n    reverse_proxy 127.0.0.1:${g.port}\n}`)
-      .join('\n\n') + '\n';
-  fs.writeFileSync(path.join(CADDY_DIR, 'groups.caddy'), body);
+  const boardBlock = `board.${BASE_DOMAIN} {\n    tls internal\n    reverse_proxy 127.0.0.1:${PORT}\n}`;
+  // 组子域名只供客户端同步（Bearer 令牌）与已登录浏览器使用，未登录一律跳回门户登录
+  const groupBlocks = groups
+    .map((g) => `${g.slug}.${BASE_DOMAIN} {
+    tls internal
+    @api header Authorization *
+    handle @api {
+        reverse_proxy 127.0.0.1:${g.port}
+    }
+    @adm header X-Admin-Key *
+    handle @adm {
+        reverse_proxy 127.0.0.1:${g.port}
+    }
+    handle /health {
+        reverse_proxy 127.0.0.1:${g.port}
+    }
+    @logged header Cookie *pf_session=*
+    handle @logged {
+        reverse_proxy 127.0.0.1:${g.port}
+    }
+    handle {
+        redir https://${BASE_DOMAIN}/login 302
+    }
+}`)
+    .join('\n\n');
+  fs.writeFileSync(path.join(CADDY_DIR, 'groups.caddy'), boardBlock + '\n\n' + groupBlocks + '\n');
   // 通过 Caddy 管理 API 热加载主配置（主配置里有一行 import groups.caddy）
   const main = fs.readFileSync(path.join(CADDY_DIR, 'Caddyfile'), 'utf8');
   const req = http.request(
@@ -376,7 +415,7 @@ const server = http.createServer(async (req, res) => {
     // Caddy on-demand TLS 校验：只允许已创建的组域名签证书
     if (p === '/api/ondemand') {
       const domain = (url.searchParams.get('domain') || '').toLowerCase();
-      let okDomain = domain === BASE_DOMAIN;
+      let okDomain = domain === BASE_DOMAIN || domain === 'board.' + BASE_DOMAIN;
       if (!okDomain && domain.endsWith('.' + BASE_DOMAIN)) {
         const slug = domain.slice(0, -(BASE_DOMAIN.length + 1));
         okDomain = !!db.prepare('SELECT 1 FROM groups WHERE slug = ?').get(slug);
@@ -386,6 +425,17 @@ const server = http.createServer(async (req, res) => {
     }
 
     const user = currentUser(req);
+
+    // ---- board 子域名：所有人同一个看板地址，登录后按所选组（bg cookie）代理到对应实例 ----
+    const host = String(req.headers.host || '').split(':')[0].toLowerCase();
+    if (host === 'board.' + BASE_DOMAIN) {
+      if (!user) return redirect(res, `https://${BASE_DOMAIN}/login`);
+      const gid = Number(parseCookies(req).bg || 0);
+      const group = gid ? db.prepare('SELECT * FROM groups WHERE id = ?').get(gid) : null;
+      const mem = group && db.prepare('SELECT 1 FROM memberships WHERE user_id = ? AND group_id = ?').get(user.id, group.id);
+      if (!group || !mem) return redirect(res, `https://${BASE_DOMAIN}/home`);
+      return proxyToInstance(req, res, group);
+    }
 
     // ---- auth pages ----
     if ((p === '/login' || p === '/register') && req.method === 'GET') {
@@ -441,6 +491,17 @@ const server = http.createServer(async (req, res) => {
 
     if (!user) return redirect(res, '/login');
 
+    // ---- 选择当前组并跳到统一看板地址 ----
+    const gt = p.match(/^\/goto\/(\d+)$/);
+    if (gt && req.method === 'GET') {
+      const group = db.prepare('SELECT * FROM groups WHERE id = ?').get(Number(gt[1]));
+      const mem = group && db.prepare('SELECT 1 FROM memberships WHERE user_id = ? AND group_id = ?').get(user.id, group.id);
+      if (!group || !mem) return redirect(res, '/home?err=' + encodeURIComponent('你不是该家庭组的成员'));
+      const secure = (req.headers['x-forwarded-proto'] || '') === 'https' ? '; Secure' : '';
+      res.setHeader('Set-Cookie', `bg=${group.id}; HttpOnly; Path=/; Domain=${BASE_DOMAIN}; SameSite=Lax; Max-Age=2592000${secure}`);
+      return redirect(res, `https://board.${BASE_DOMAIN}/`);
+    }
+
     // ---- home ----
     if (p === '/' || p === '/home') {
       const rows = db.prepare(`
@@ -453,12 +514,13 @@ const server = http.createServer(async (req, res) => {
         const isOwner = g.owner_id === user.id;
         cards.push(`<div class="card">
           <h3>${esc(g.name)} ${isOwner ? '<span class="badge owner">组长</span>' : '<span class="badge">成员</span>'}</h3>
-          <div class="gmeta">成员 ${count ?? '—'} / 6 · 看板 ${esc(g.slug)}.${esc(BASE_DOMAIN)}</div>
+          <div class="gmeta">成员 ${count ?? '—'} / 6</div>
           <div class="actions">
-            <a class="btn sm" href="https://${esc(g.slug)}.${esc(BASE_DOMAIN)}" target="_blank" rel="noopener">打开看板（原版）</a>
+            <a class="btn sm" href="/goto/${g.id}">打开看板</a>
             ${isOwner ? `<a class="btn ghost sm" href="/groups/${g.id}/invites">邀请码</a>` : ''}
             <a class="btn ghost sm" href="/groups/${g.id}/sync">同步命令</a>
-          </div></div>`);
+          </div>
+          <div style="font-size:11.5px;color:#9a8f6d;margin-top:10px">首次使用需在本机运行一次同步命令完成绑定，之后自动同步</div></div>`);
       }
       const msg = url.searchParams.get('msg');
       const err = url.searchParams.get('err');
@@ -466,7 +528,7 @@ const server = http.createServer(async (req, res) => {
       <main>
         ${msg ? `<div class="ok">${esc(msg)}</div>` : ''}${err ? `<div class="err">${esc(err)}</div>` : ''}
         <h2>我的家庭组</h2>
-        <p class="hint">点「打开看板」进入该组的原版看板（原项目界面，门户不改动）</p>
+        <p class="hint">点「打开看板」进入该组的看板（所有组共用一个看板地址，登录后显示你所在组的数据）</p>
         <div class="grid">
           ${cards.join('')}
           <form method="post" action="/groups" class="card" style="border-style:dashed">
@@ -509,7 +571,7 @@ const server = http.createServer(async (req, res) => {
         const m = await instanceCreateMember(group, { name: user.display_name, email: user.email, role: 'manager' });
         db.prepare('INSERT INTO memberships (user_id, group_id, instance_member_id, join_uri, role, joined_at) VALUES (?, ?, ?, ?, ?, ?)')
           .run(user.id, group.id, m.member.id, m.inviteUri, 'owner', now());
-        return redirect(res, `/groups/${group.id}/sync?msg=` + encodeURIComponent('家庭组创建成功！先在本机运行同步命令完成绑定，再把邀请码发给成员'));
+        return redirect(res, `/goto/${group.id}`);
       } catch (e) {
         if (created) await removeInstanceContainer(created.containerName);
         db.prepare('DELETE FROM groups WHERE slug = ?').run(slug);
@@ -532,7 +594,7 @@ const server = http.createServer(async (req, res) => {
         db.prepare('INSERT INTO memberships (user_id, group_id, instance_member_id, join_uri, role, joined_at) VALUES (?, ?, ?, ?, ?, ?)')
           .run(user.id, group.id, m.member.id, m.inviteUri, 'member', now());
         db.prepare('UPDATE invites SET used_by = ?, used_at = ? WHERE code = ?').run(user.id, now(), code);
-        return redirect(res, `/groups/${group.id}/sync?msg=` + encodeURIComponent(`已加入「${group.name}」，运行下面的同步命令即可开始`));
+        return redirect(res, `/goto/${group.id}`);
       } catch (e) {
         return redirect(res, '/home?err=' + encodeURIComponent('加入失败：' + e.message.slice(0, 120)));
       }
@@ -554,7 +616,7 @@ const server = http.createServer(async (req, res) => {
           <div class="cmd">${esc(joinCmd)}</div>
           <div class="actions">
             <button class="btn sm" onclick="navigator.clipboard.writeText(document.querySelector('.cmd').innerText)">复制命令</button>
-            <a class="btn ghost sm" href="https://${esc(group.slug)}.${esc(BASE_DOMAIN)}" target="_blank" rel="noopener">打开看板（原版）</a>
+            <a class="btn ghost sm" href="/goto/${group.id}">打开看板</a>
             <a class="btn ghost sm" href="/home">返回我的家庭组</a>
           </div>
           <p class="hint" style="margin-top:16px">主号额度绑定：在运行过上面命令的电脑上执行 <b>agy-family master bind</b> 并选择家庭组主号（仅组长需要）。</p>
@@ -604,4 +666,5 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`platform listening on :${PORT}, base domain ${BASE_DOMAIN}`);
+  try { regenCaddy(); } catch (e) { console.log('regenCaddy at startup failed:', e.message); }
 });
