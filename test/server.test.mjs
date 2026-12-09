@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import test from 'node:test';
+import vm from 'node:vm';
+import { safeVersion } from '../packages/core/src/version-recovery.mjs';
 import { createApp } from '../packages/server-core/src/index.mjs';
+import { ensureSchema } from '../packages/server-core/src/schema.mjs';
 import { renderDashboardHtml } from '../packages/server-core/src/ui.mjs';
+import { renderVersionReports } from '../packages/server-core/src/ui/version-recovery.mjs';
+import { deviceVersionReports } from '../packages/server-core/src/version-reports.mjs';
 import { dispatchWebhook, validateWebhookUrl } from '../packages/server-core/src/webhooks.mjs';
 import { createSqliteAdapter } from '../packages/server-node/src/db-sqlite.mjs';
 import { startNodeServer } from '../packages/server-node/src/server.mjs';
@@ -4438,4 +4443,45 @@ test('simultaneous first block and delayed older block preserve the newer device
   block.release();
   assert.equal((await older).status, 426);
   assert.equal((await db.get('SELECT success_at FROM device_version_state')).success_at, now);
+});
+
+test('device_version_state migration preserves newer recovered devices and UI summary avoids zero-update label', async (t) => {
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  await ensureSchema(db);
+  // Drop device_version_state to simulate a pre-0015 existing database with historical blocks.
+  await db.run('DROP TABLE device_version_state');
+  const t1 = Date.UTC(2026, 10, 1, 10, 0, 0);
+  const t2 = Date.UTC(2026, 10, 10, 10, 0, 0);
+  await db.run(
+    "INSERT INTO member_devices (member_id, device_id, client_kind, client_version, last_seen_at, first_seen_at) VALUES ('m1', 'dev-upgraded-aaaa', 'cli', '0.6.54', ?, ?), ('m1', 'dev-stillblk-bbbb', 'cli', '0.6.50', ?, ?)",
+    [t2, t1, t1, t1],
+  );
+  await db.run(
+    "INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES ('ev1', 'm1', 'Alice', 'dev-upgraded-aaaa', 'version.blocked', 'warn', 'old block', ?), ('ev2', 'm1', 'Alice', 'dev-stillblk-bbbb', 'version.blocked', 'warn', 'new block', ?)",
+    [t1, t2],
+  );
+
+  await ensureSchema(db);
+  const map = await deviceVersionReports(db, '0.6.54', 'm1');
+  const rows = map.get('m1') || [];
+  const upgraded = rows.find((r) => r.suffix === 'aaaa');
+  const stillBlocked = rows.find((r) => r.suffix === 'bbbb');
+  assert.equal(upgraded?.status, 'recovered');
+  assert.equal(upgraded?.version, '0.6.54');
+  assert.equal(upgraded?.recoveredAt, t2);
+  assert.equal(stillBlocked?.status, 'blocked');
+  assert.equal(stillBlocked?.version, '');
+
+  const runRender = (lang, reports, collapsible = true) => {
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    return vm.runInNewContext(`(${renderVersionReports.toString()})(reports, collapsible)`, { lang, esc, safeVersion, reports, collapsible });
+  };
+  const recoveredZh = runRender('zh', [{ suffix: 'aaaa', version: '0.6.54', minVersion: '0.6.54', status: 'recovered', blockedAt: t1, observedAt: null }], true);
+  assert.match(recoveredZh, /已恢复同步 \(1\)/);
+  assert.doesNotMatch(recoveredZh, /0 台设备需要更新|1970/);
+
+  const singleEn = runRender('en', [{ suffix: 'bbbb', version: '0.6.50', minVersion: '0.6.54', status: 'blocked', blockedAt: t2, observedAt: t2 }], true);
+  assert.match(singleEn, /1 device needs updating/);
+  assert.match(singleEn, /class="btn btn-sm" data-recovery-copy="agy-family update"/);
 });

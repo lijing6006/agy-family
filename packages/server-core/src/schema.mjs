@@ -232,7 +232,7 @@ export async function ensureSchema(db) {
   // Import old audit records once. Commits the table and its history together.
   const migrated = await db.get("SELECT name FROM sqlite_master WHERE type='table' AND name='device_version_state'");
   if (!migrated) {
-    await db.batch([
+    const migrationStmts = [
       { sql: `CREATE TABLE IF NOT EXISTS device_version_state (
           member_id TEXT NOT NULL, device_id TEXT NOT NULL,
           blocked_version TEXT, blocked_at INTEGER, block_revision INTEGER NOT NULL DEFAULT 0,
@@ -252,8 +252,13 @@ export async function ensureSchema(db) {
         INSERT INTO device_version_state (member_id, device_id, blocked_at, block_revision)
         SELECT member_id, device_id, blocked_at, 1 FROM ranked WHERE registered OR position<=8
         ON CONFLICT(member_id, device_id) DO UPDATE SET blocked_at=excluded.blocked_at,
-          block_revision=1, success_at=NULL, success_version=NULL WHERE block_revision=0`, params: [] },
-    ]);
+          block_revision=1,
+          success_at=CASE WHEN excluded.blocked_at >= COALESCE(success_at, 0) THEN NULL ELSE success_at END,
+          success_version=CASE WHEN excluded.blocked_at >= COALESCE(success_at, 0) THEN NULL ELSE success_version END
+        WHERE block_revision=0`, params: [] },
+    ];
+    if (typeof db.batch === 'function') await db.batch(migrationStmts);
+    else for (const s of migrationStmts) await db.run(s.sql, s.params);
   }
   // Idempotent column migrations for existing SQLite / D1 databases.
   try {
