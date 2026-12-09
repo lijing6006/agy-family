@@ -1,0 +1,1 @@
+{"description":"Jing 家庭组公用门户：邮箱登录 + 创建/加入家庭组，实例由原版 agy-family 提供","engines":{"node":">=22.13.0"},"name":"agy-family-platform","private":true,"scripts":{"start":"node src/server.mjs"},"type":"module","version":"0.1.0"}

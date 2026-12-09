@@ -1,4 +1,10 @@
-# agy-family
+# agy-family（Jing 维护的 fork）
+
+> **本 fork 由 Jing 维护**：GitHub [@lijing6006](https://github.com/lijing6006) · 博客 [jingrouer.top](https://jingrouer.top)
+>
+> 在原版基础上新增 **公用平台门户**（[`platform/`](./platform)）：邮箱注册登录、创建 / 邀请码加入家庭组、每个组自动开通独立看板实例。在线体验：**hub.jingrouer.top**。原版核心代码未做改动。
+>
+> 本项目 fork 自 [xy-tuoren/agy-family](https://github.com/xy-tuoren/agy-family)，遵循 MIT 协议，感谢原作者的开源工作。
 
 **专为 Google One AI Pro / Ultra（Antigravity）家庭组拼车打造的透明用量看板。**
 
