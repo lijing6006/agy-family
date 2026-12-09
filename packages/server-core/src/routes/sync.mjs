@@ -2,10 +2,11 @@
 
 import { isHostedUsageSource, normalizeUsageSource } from '../../../core/src/usage-sources.mjs';
 
-import { MAX_BUCKETS_PER_SYNC } from '../../../core/src/buckets.mjs';
+import { MAX_BUCKET_AGE_MS, MAX_BUCKETS_PER_SYNC } from '../../../core/src/buckets.mjs';
 import { estimateUsageUsd, isKnownModelRate } from '../../../core/src/pricing.mjs';
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
 import { clampSyncIntervalSeconds } from '../../../core/src/sync-interval-policy.mjs';
+import { safeVersion } from '../../../core/src/version-recovery.mjs';
 import { randomId, sha256Hex } from '../crypto.mjs';
 import {
   buildSubscriptionQuotaParams,
@@ -198,11 +199,28 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         !/^v?\d+\.\d+\.\d+/i.test(incomingClientVer) ||
         compareSemverStr(incomingClientVer, minClientVer) < 0)
     ) {
-      const recentBlock = await db.get(
+      const blockedVersion = safeVersion(incomingClientVer);
+      // Keep device state independent of audit retention and six-hour alert deduplication.
+      // At most eight unregistered IDs can occupy observation slots for this member.
+      const write = await db.run(`INSERT INTO device_version_state (member_id, device_id, blocked_version, blocked_at, block_revision)
+        SELECT ?1, ?2, ?3, ?4, 1 WHERE EXISTS (
+          SELECT 1 FROM device_version_state WHERE member_id=?1 AND device_id=?2
+        ) OR EXISTS (
+          SELECT 1 FROM member_devices WHERE member_id=?1 AND device_id=?2
+        ) OR (SELECT COUNT(*) FROM device_version_state s WHERE s.member_id=?1 AND NOT EXISTS (
+          SELECT 1 FROM member_devices d WHERE d.member_id=s.member_id AND d.device_id=s.device_id
+        )) < ?5
+        ON CONFLICT(member_id, device_id) DO UPDATE SET
+          blocked_version=excluded.blocked_version, blocked_at=excluded.blocked_at,
+          block_revision=block_revision+1, success_at=NULL, success_version=NULL
+        WHERE excluded.blocked_at >= MAX(COALESCE(blocked_at,0), COALESCE(success_at,0))`,
+        [member.id, deviceId, blockedVersion, now, MAX_DEVICES_PER_MEMBER]);
+      const recorded = (write?.meta?.changes ?? write?.changes) > 0;
+      const recentBlock = recorded && await db.get(
         `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'version.blocked' AND detected_at >= ? LIMIT 1`,
         [member.id, deviceId, now - 6 * 3_600_000],
       );
-      if (!recentBlock) {
+      if (recorded && !recentBlock) {
         const verLbl = incomingClientVer ? `v${incomingClientVer}` : '未知版本';
         await db.run(
           'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
@@ -222,6 +240,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         {
           error: `Client version ${incomingClientVer || 'unknown'} is below the family minimum (v${minClientVer}). Run: agy-family update`,
           code: 'CLIENT_VERSION_TOO_OLD',
+          updateRequired: true,
           minClientVersion: minClientVer,
           serverVersion: SERVER_VERSION,
           clientVersion: incomingClientVer || null,
@@ -281,7 +300,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     }
 
     const maxAllowedTs = now + 24 * 60 * 60 * 1000;
-    const minAllowedTs = now - 400 * 24 * 60 * 60 * 1000;
+    const minAllowedTs = now - MAX_BUCKET_AGE_MS;
     const normalizedBuckets = [];
     const unknownModelsSeen = new Set();
     const rateCheckOpts = {
@@ -665,13 +684,17 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     }
 
     // Detect client version downgrade on the same device & client kind (e.g. rolling back to bypass checks)
+    let observation;
     let versionDowngradeSummary = '';
     if (clientVersion) {
       try {
         const prevDev = await db.get(
-          'SELECT client_kind, client_version FROM member_devices WHERE member_id = ? AND device_id = ?',
+          `SELECT d.client_kind, d.client_version, b.blocked_at, b.block_revision, b.success_at, b.success_version FROM (SELECT ? AS member_id, ? AS device_id) k
+           LEFT JOIN member_devices d USING (member_id, device_id)
+           LEFT JOIN device_version_state b USING (member_id, device_id)`,
           [member.id, deviceId],
         );
+        observation = prevDev;
         if (
           prevDev &&
           prevDev.client_kind === clientKind &&
@@ -1048,6 +1071,21 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       fetchFn,
     });
 
+    // Legacy uploaders withhold coverage after any incomplete ACK, even on their final batch.
+    const finalBatch = body.incompleteSync === undefined
+      ? usageThroughAt !== null
+      : body.incompleteSync === false;
+    const version = safeVersion(clientVersion);
+    if (version && observation && finalBatch &&
+        !unverifiedHostedTotals && accountStatus !== 'mismatch' && !integrityBlockedCount && accepted === buckets.length) {
+      // Compare the observed revision as well as time: two requests can start in the same millisecond.
+      await db.run(`INSERT INTO device_version_state (member_id, device_id, success_version, success_at)
+        VALUES (?, ?, ?, ?) ON CONFLICT(member_id, device_id) DO UPDATE SET
+          success_version=excluded.success_version, success_at=excluded.success_at
+        WHERE block_revision=? AND excluded.success_at > COALESCE(blocked_at,0)
+          AND excluded.success_at >= COALESCE(success_at,0)`,
+        [member.id, deviceId, version, now, observation.block_revision ?? 0]);
+    }
     return jsonRes({
       ok: true,
       acceptedBuckets: accepted,

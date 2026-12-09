@@ -4275,3 +4275,167 @@ test('hosted usage retains its source on the board and respects the server accou
   assert.equal((await db.get('SELECT COUNT(*) AS n FROM device_odometers WHERE device_id = ?', ['third'])).n, 1);
   assert.equal((await db.get('SELECT COUNT(*) AS n FROM device_sync_coverage WHERE device_id = ?', ['third'])).n, 1);
 });
+
+test('device recovery scopes first-contact blocks and waits for a successful matching sync', async (t) => {
+  const db = createSqliteAdapter();
+  t.after(() => db.close());
+  let now = Date.now();
+  const app = createApp({ db, adminKey: 'manager', nowFn: () => ++now });
+  const admin = { 'X-Admin-Key': 'manager' };
+  const req = (path, headers, body, method = body ? 'POST' : 'GET') => app(new Request('https://board.test' + path, {
+    method, headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }));
+  const member = async name => (await req('/api/admin/members', admin, { name })).json();
+  const a = await member('Member');
+  const b = await member('Second');
+  const own = { Authorization: 'Bearer ' + a.token };
+  const sync = (deviceId, version, extra = {}) => req('/api/sync', own, { deviceId, client: { version }, incompleteSync: false, buckets: [], ...extra });
+  const setMinimum = v => req('/api/admin/settings', admin, { minClientVersion: v }, 'PATCH');
+  const detail = async headers => (await req('/api/board/member/' + a.member.id, headers)).json();
+  const reports = async () => (await detail(own)).versionReports;
+  await sync('firstXabcd', '1.0.0');
+  await setMinimum('2.0.0');
+  assert.equal((await reports())[0].status, 'update');
+  // A partial high-version upload cannot clear a policy-only warning.
+  await sync('firstXabcd', '2.0.0', { incompleteSync: true });
+  assert.equal((await reports())[0].status, 'update');
+  for (const [id, version] of [['firstXabcd', '1.0.0'], ['otherYabcd', undefined]]) {
+    const res = await sync(id, version);
+    assert.equal(res.status, 426);
+    assert.equal((await res.json()).updateRequired, true);
+  }
+  let blocked = await reports();
+  assert.deepEqual(blocked.map(d => [d.suffix, d.status, d.version]), [['Xabcd', 'blocked', '1.0.0'], ['Yabcd', 'blocked', '']]);
+  await sync('firstXabcd', '1.0.0');
+  const previousBlock = blocked;
+  blocked = await reports();
+  assert.ok(blocked[0].blockedAt > previousBlock[0].blockedAt);
+  for (const headers of [{}, { Authorization: 'Bearer ' + b.token }]) {
+    assert.equal((await detail(headers)).versionReports, undefined);
+  }
+  await req('/api/admin/settings', admin, { boardViewKey: 'view' }, 'PATCH');
+  assert.equal((await detail({ 'x-view-key': 'view' })).versionReports, undefined);
+  const overview = await (await req('/api/admin/overview', admin)).json();
+  assert.deepEqual(overview.members.find(m => m.id === a.member.id).versionReports, blocked);
+  // An unacknowledged bucket and a non-final batch both leave the block pending.
+  await sync('firstXabcd', '2.0.0', { buckets: [null] });
+  await sync('firstXabcd', '2.0.0', { incompleteSync: true });
+  assert.deepEqual(await reports(), blocked);
+  const run = db.run;
+  db.run = (sql, params) => {
+    if (sql.includes('success_version=excluded.success_version')) throw new Error('fixture final write failure');
+    return run(sql, params);
+  };
+  assert.equal((await sync('firstXabcd', '2.0.0')).status, 500);
+  db.run = run;
+  assert.deepEqual(await reports(), blocked);
+  await setMinimum('1.0.0');
+  assert.equal((await reports())[0].status, 'ok');
+  await setMinimum('2.0.0');
+  await sync('firstXabcd', '2.1.0');
+  const recovered = await reports();
+  assert.equal(recovered[0].status, 'recovered');
+  assert.equal(recovered[0].version, '2.1.0');
+  assert.ok(recovered[0].recoveredAt > recovered[0].blockedAt);
+  assert.deepEqual(recovered[1], blocked[1]);
+  // An older success cannot be reused after raising the floor a second time.
+  await setMinimum('3.0.0');
+  await sync('firstXabcd', '3.0.0', { incompleteSync: true });
+  assert.equal((await reports())[0].status, 'update');
+  await setMinimum('2.0.0');
+  await sync('firstXabcd', '1.0.0');
+  assert.equal((await reports())[0].status, 'blocked');
+
+  // Actual v0.6.54 wire shape: a full non-final batch has no snapshot metadata.
+  const hour = Math.floor(now / 3600000) * 3600000;
+  const batch = Array.from({ length: 1000 }, (_, i) => ({
+    hourMs: hour - Math.floor(i / 2) * 3600000, source: i % 2 ? 'cli' : 'desktop',
+    model: 'Gemini 4 Neon', steps: 1, inputTokens: 100,
+  }));
+  const intermediate = await sync('firstXabcd', '2.1.0', { incompleteSync: undefined, buckets: batch });
+  assert.equal((await intermediate.json()).acceptedBuckets, 1000);
+  assert.equal((await reports())[0].status, 'blocked');
+  // The old client still attaches snapshot metadata after 999/1000 accepted, but withholds coverage.
+  const partial = await sync('firstXabcd', '2.1.0', { incompleteSync: undefined, buckets: [null, ...batch.slice(1)] });
+  assert.equal((await partial.json()).acceptedBuckets, 999);
+  await sync('firstXabcd', '2.1.0', { incompleteSync: undefined, buckets: [batch[0]], odometer: null });
+  assert.equal((await reports())[0].status, 'blocked');
+  const rollback = await sync('firstXabcd', '2.1.0', { incompleteSync: undefined,
+    buckets: [{ ...batch[0], inputTokens: 50 }, ...batch.slice(1)] });
+  assert.equal((await rollback.json()).integrityBlocked, 1);
+  await sync('firstXabcd', '2.1.0', { incompleteSync: undefined, buckets: [batch[0]], odometer: null });
+  assert.equal((await reports())[0].status, 'blocked');
+  const finalTime = now;
+  await sync('firstXabcd', '2.1.0', { incompleteSync: undefined, buckets: batch, syncedAt: finalTime,
+    usageThroughAt: finalTime, lookbackDays: 31, odometer: { dbFiles: 1, allTimeTokens: 100000, allTimeSteps: 1000 } });
+  assert.equal((await reports())[0].status, 'recovered');
+
+  // Pause a successful response at its final write and interleave another 426.
+  await sync('firstXabcd', '1.0.0');
+  const arrived = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  db.run = async (sql, params) => {
+    if (sql.includes('success_version=excluded.success_version')) {
+      arrived.resolve();
+      await resume.promise;
+    }
+    return run(sql, params);
+  };
+  const inflight = sync('firstXabcd', '2.1.0');
+  await arrived.promise;
+  await sync('firstXabcd', '1.0.0');
+  resume.resolve();
+  assert.equal((await inflight).status, 200);
+  db.run = run;
+  assert.equal((await reports())[0].status, 'blocked');
+
+  // Registered devices retain their slots; rejected-only identities are bounded.
+  for (let i = 0; i < 12; i++) {
+    assert.equal((await sync('blocked-only-' + i, '1.0.0')).status, 426);
+  }
+  assert.equal((await reports()).length, 9); // one registered and eight first-contact blocks
+  assert.equal((await db.get("SELECT COUNT(DISTINCT device_id) AS n FROM integrity_events WHERE kind='version.blocked'")).n, 9);
+});
+
+test('simultaneous first block and delayed older block preserve the newer device observation', async t => {
+  const db = createSqliteAdapter();
+  t.after(() => db.close());
+  let now = Date.now();
+  const app = createApp({ db, adminKey: 'fixture', nowFn: () => now });
+  const request = (path, body, headers, method = 'POST') => app(new Request('https://board.test' + path, {
+    method, body: JSON.stringify(body), headers: { ...headers, 'Content-Type': 'application/json' },
+  }));
+  const admin = { 'X-Admin-Key': 'fixture' };
+  const { token } = await (await request('/api/admin/members', { name: 'Fixture' }, admin)).json();
+  await request('/api/admin/settings', { minClientVersion: '2.0.0' }, admin, 'PATCH');
+  const sync = version => request('/api/sync', { deviceId: 'race-fixture', client: { version }, incompleteSync: false, buckets: [] },
+    { Authorization: 'Bearer ' + token });
+  const run = db.run;
+  function pause(statement) {
+    const reached = Promise.withResolvers(), release = Promise.withResolvers();
+    db.run = async (sql, params) => {
+      if (sql.includes(statement)) { reached.resolve(); await release.promise; }
+      return run(sql, params);
+    };
+    return { reached: reached.promise, release: release.resolve };
+  }
+  const success = pause('success_version=excluded.success_version');
+  const first = sync('2.0.0');
+  await success.reached;
+  assert.equal((await sync('1.0.0')).status, 426);
+  success.release();
+  await first;
+  assert.equal((await db.get('SELECT success_at FROM device_version_state')).success_at, null);
+  db.run = run;
+  now++;
+  await sync('2.0.0');
+  const block = pause('block_revision=block_revision+1');
+  now++;
+  const older = sync('1.0.0');
+  await block.reached;
+  now++;
+  await sync('2.0.0');
+  block.release();
+  assert.equal((await older).status, 426);
+  assert.equal((await db.get('SELECT success_at FROM device_version_state')).success_at, now);
+});

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -165,7 +165,9 @@ test('legacy board verifies binding with a metadata-only heartbeat before the jo
   const identity = await fetchMemberIdentity({ url: 'https://board.test', token: 'fixture', deviceId: 'device', fetchFn: async (url, opts) => {
     calls.push(new URL(url).pathname);
     if (url.endsWith('/me')) return Response.json({ authenticated: true, memberId: 'm', memberName: 'M' });
-    assert.deepEqual(JSON.parse(opts.body), { deviceId: 'device', buckets: [] });
+    const payload = JSON.parse(opts.body);
+    assert.match(payload.client.version, /^\d+\.\d+\.\d+$/);
+    assert.deepEqual(payload, { deviceId: 'device', client: { kind: 'cli', version: payload.client.version }, incompleteSync: true, buckets: [] });
     return Response.json({ ok: true, acceptedBuckets: 0, member: { id: 'm', expectedEmailHash } });
   } });
   assert.deepEqual(calls, ['/api/auth/me', '/api/sync']);
@@ -183,12 +185,17 @@ test('batch checkpoints survive a partial sync and retry only outstanding bucket
   const fetchFn = async (_url, opts) => {
     const body = JSON.parse(opts.body);
     sent.push(body);
-    if (sent.length === 2) return Response.json({ error: 'fixture interruption' }, { status: 503 });
+    if (sent.length === 2) return Response.json({ error: 'untrusted command', minClientVersion: '3.0.0; bad' }, { status: 426 });
     return Response.json({ ok: true, acceptedBuckets: body.buckets.length, integrityBlocked: 1,
       member: { id: 'm', count: sent.length }, masterQuotaUpdated: Boolean(body.subscriptionQuota) });
   };
   const checkpoint = () => JSON.parse(readFileSync(join(clientConfigDir(home), 'synced-hashes.json')));
-  await assert.rejects(pushClientSync({ cfg, home, payload, nextSyncedHashes: diff.nextSyncedHashes, fetchFn }), /interruption/);
+  await assert.rejects(pushClientSync({ cfg, home, payload, nextSyncedHashes: diff.nextSyncedHashes, fetchFn }), err => {
+    assert.equal(err.status, 426);
+    assert.match(err.message, /agy-family --version.*agy-family update.*agy-family sync/);
+    assert.doesNotMatch(err.message, /bad|untrusted/);
+    return true;
+  });
   assert.deepEqual(sent.map((b) => b.buckets.length), [1000, 4]);
   assert.deepEqual(checkpoint(), diffSyncBuckets(buckets.slice(0, 1000)).nextSyncedHashes);
   assert.equal(sent[0].odometer, undefined);
@@ -448,3 +455,199 @@ for (const renamed of [false, true]) {
     assert.equal(events.n, 0);
   });
 }
+
+test('manual CLI preserves an unacknowledged SQLite bucket beyond the next scan window', async t => {
+  const home = profile(t);
+  const server = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'fixture' });
+  t.after(() => server.close());
+  const url = 'http://127.0.0.1:' + server.port;
+  const admin = { url, adminKey: 'fixture' };
+  const member = await adminApiRequest({ ...admin, path: '/api/admin/members', method: 'POST', body: { name: 'Fixture' } });
+  await joinFamilyBoard(member.inviteUri, { home });
+  const dir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(dir, { recursive: true });
+  const usage = new DatabaseSync(join(dir, 'fixture.db'));
+  usage.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB)');
+  usage.prepare('INSERT INTO steps VALUES (15,3,?)').run(makeStepMetadata({ tsMs: Date.now() - 30 * 24 * HOUR_MS, input: 100 }));
+  usage.close();
+  const setFloor = v => adminApiRequest({ ...admin, path: '/api/admin/settings', method: 'PATCH', body: { minClientVersion: v } });
+  await setFloor('9.0.0');
+  await assert.rejects(runCli(home, url, ['sync', '--no-probe']), /agy-family update/);
+  assert.equal((await server.db.get('SELECT COUNT(*) AS n FROM usage_buckets')).n, 0);
+  await setFloor('0.1.0');
+  await runCli(home, url, ['sync', '--no-probe', '--days', '7']);
+  assert.equal((await server.db.get('SELECT SUM(steps) AS n FROM usage_buckets')).n, 1);
+  assert.ok(!existsSync(join(clientConfigDir(home), 'pending-buckets.json')));
+});
+
+test('saved usage stays scoped to the original binding, member and device', async t => {
+  const binding = hashEmailSha256('fixture@example.test');
+  const original = { url: 'https://board.test', token: 'fixture', memberId: 'one', expectedEmailHash: binding };
+  const deviceId = 'device-one';
+  const bucket = { hourMs: 123, model: 'fixture', steps: 1, source: 'cli' };
+  const verified = { status: 'verified', emailHash: binding };
+  for (const change of ['account', 'device', 'member', 'binding']) {
+    const home = profile(t);
+    await assert.rejects(pushClientSync({ home, cfg: original, nextSyncedHashes: {}, payload: {
+      deviceId, account: verified, buckets: [bucket],
+    }, fetchFn: async () => new Response('', { status: 426 }) }));
+    const cfg = { ...original };
+    const payload = { deviceId, account: verified, buckets: [] };
+    if (change === 'device') payload.deviceId = 'device-two';
+    if (change === 'member') cfg.memberId = 'two';
+    if (change === 'binding') cfg.expectedEmailHash = hashEmailSha256('other@example.test');
+    if (change === 'account') payload.account = { status: 'mismatch' };
+    const capture = async (_, opts) => {
+      const request = JSON.parse(opts.body);
+      assert.equal(request.buckets.length, 0);
+      if (change === 'account') assert.equal(request.incompleteSync, true);
+      return Response.json({ ok: true, acceptedBuckets: 0 });
+    };
+    await pushClientSync({ home, cfg, payload, nextSyncedHashes: {}, fetchFn: capture });
+    if (change === 'account') {
+      let sent;
+      await pushClientSync({ home, cfg, payload: { ...payload, account: verified }, nextSyncedHashes: {},
+        fetchFn: async (_, opts) => {
+          sent = JSON.parse(opts.body).buckets;
+          return Response.json({ ok: true, acceptedBuckets: sent.length });
+        } });
+      assert.deepEqual(sent, [bucket]);
+    }
+  }
+});
+
+test('legacy unbound hosted usage cannot replay after binding to the same active email', async t => {
+  const home = profile(t);
+  const dir = clientConfigDir(home);
+  const hash = hashEmailSha256('fixture@family.test');
+  const cfg = { url: 'https://board.test', token: 'fixture', memberId: 'one', joinedAt: 1, expectedEmailHash: hash };
+  const previous = { deviceId: 'device', syncedAt: 5, account: { status: 'unbound', emailHash: hash },
+    buckets: [{ hourMs: Date.now(), source: 'orca', model: 'fixture', inputTokens: 101, steps: 1 }] };
+  writeFileSync(join(dir, 'last-payload.json'), JSON.stringify(previous));
+  writeFileSync(join(dir, 'last-result.json'), JSON.stringify({ blockedByMinVersion: true, versionBlockedAt: 6 }));
+  const payload = { ...previous, account: { status: 'verified', emailHash: hash }, buckets: [] };
+  await pushClientSync({ home, cfg, payload, nextSyncedHashes: {}, fetchFn: async (_, opts) => {
+    assert.deepEqual(JSON.parse(opts.body).buckets, []);
+    return Response.json({ ok: true, acceptedBuckets: 0 });
+  } });
+});
+
+for (const variant of ['after recovery', 'before recovery', 'renamed restore', 'dry-run preview', 'legacy lower bound']) {
+  test('manual replay with ' + variant, async t => {
+    const home = profile(t);
+    const server = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'fixture' });
+    t.after(() => server.close());
+    const url = 'http://127.0.0.1:' + server.port;
+    const admin = { url, adminKey: 'fixture' };
+    const member = await adminApiRequest({ ...admin, path: '/api/admin/members', method: 'POST', body: { name: 'Fixture' } });
+    await joinFamilyBoard(member.inviteUri, { home });
+    const dir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+    mkdirSync(dir, { recursive: true });
+    const now = Date.now() - 60000;
+    function session(name, rows) {
+      const sqlite = new DatabaseSync(join(dir, name));
+      sqlite.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB)');
+      for (const [tsMs, input] of rows) sqlite.prepare('INSERT INTO steps VALUES (15,3,?)').run(makeStepMetadata({ tsMs, input }));
+      sqlite.close();
+    }
+    session('keep.db', [[now - 401 * 24 * HOUR_MS, 99], [now, 103]]);
+    session('pruned.db', [[now, 207]]);
+    const floor = v => adminApiRequest({ ...admin, path: '/api/admin/settings', method: 'PATCH', body: { minClientVersion: v } });
+    await floor('9.0.0');
+    await assert.rejects(runCli(home, url, ['sync', '--no-probe', '--days', '500']), /agy-family update/);
+    const state = clientConfigDir(home);
+    const basisPath = join(state, 'replay-totals.json');
+    const receipts = JSON.parse(readFileSync(basisPath));
+    assert.equal(Object.keys(receipts.buckets).length, 1, 'no digests retained for the expired bucket');
+    assert.equal(Object.keys(Object.values(receipts.buckets)[0].rows).length, 2);
+    if (variant === 'after recovery') {
+      // Simulate a previously retained receipt crossing the server's acceptance horizon.
+      receipts.buckets[(now - 401 * 24 * HOUR_MS) + '|cli|expired'] = Object.values(receipts.buckets)[0];
+      writeFileSync(basisPath, JSON.stringify(receipts));
+    }
+    renameSync(join(dir, 'pruned.db'), join(home, 'saved.db'));
+    if (variant === 'before recovery' || variant === 'legacy lower bound') session('increment.db', [[now, 5]]);
+    if (variant === 'legacy lower bound') rmSync(basisPath); // Aggregate-only interrupted/old client.
+    if (variant === 'dry-run preview') {
+      const files = () => Object.fromEntries(readdirSync(state).map(name => [name, readFileSync(join(state, name)).toString('base64')]));
+      const before = files();
+      await runCli(home, url, ['sync', '--dry-run']);
+      assert.deepEqual(files(), before);
+    }
+    await floor('0.1.0');
+    const restored = await runCli(home, url, ['sync', '--no-probe']);
+    assert.match(restored.stderr, /1 个小时桶.*400 天.*未能补传/);
+    assert.deepEqual({ ...await server.db.get('SELECT SUM(input_tokens) AS input, SUM(steps) AS steps FROM usage_buckets') }, variant === 'before recovery' ? { input: 315, steps: 3 } : { input: 310, steps: 2 });
+    assert.equal(existsSync(join(state, 'pending-buckets.json')), false);
+    const archived = JSON.parse(readFileSync(join(state, 'expired-buckets.json')));
+    assert.deepEqual(archived.buckets.map(b => b.inputTokens), [99]);
+    await runCli(home, url, ['sync', '--no-probe', '--days', '500']);
+    const last = JSON.parse(readFileSync(join(state, 'last-payload.json')));
+    assert.ok(last.buckets.every(b => b.hourMs > now - 400 * 24 * HOUR_MS));
+    const result = JSON.parse(readFileSync(join(state, 'last-result.json')));
+    assert.equal(result.expiredBucketCount, 1);
+    assert.equal(result.usageSyncComplete, true);
+
+    // Each command uses a new CLI process. The server already owns 310 while the scan sees 103.
+    if (variant === 'legacy lower bound') {
+      assert.match(restored.stderr, /只能确认累计用量下限/);
+      assert.equal(result.lowerBoundBucketCount, 1);
+      assert.equal(Object.values(JSON.parse(readFileSync(basisPath)).buckets)[0].rows, null);
+      return;
+    }
+    assert.equal(result.lowerBoundBucketCount, 0);
+    assert.equal(Object.keys(JSON.parse(readFileSync(basisPath)).buckets).length, 1);
+    if (variant !== 'before recovery') session('increment.db', [[now, 5]]);
+    const totals = () => server.db.get('SELECT SUM(input_tokens) AS input, SUM(steps) AS steps FROM usage_buckets');
+    const check = async (input, steps, flags = []) => {
+      await runCli(home, url, ['sync', '--no-probe', ...flags]);
+      assert.deepEqual({ ...await totals() }, { input, steps });
+      const ack = JSON.parse(readFileSync(join(state, 'last-result.json')));
+      assert.equal(ack.integrityBlocked, 0);
+      assert.equal(ack.usageSyncComplete, true);
+      assert.equal(existsSync(join(state, 'pending-buckets.json')), false);
+    };
+    await check(315, 3);
+    await check(315, 3, ['--full']);
+    const restoredName = variant === 'renamed restore' ? 'renamed.db' : 'pruned.db';
+    renameSync(join(home, 'saved.db'), join(dir, restoredName));
+    await check(315, 3);
+    for (const name of ['keep.db', 'increment.db', restoredName]) rmSync(join(dir, name));
+    session('another-hour.db', [[now - 3 * HOUR_MS, 400]]);
+    await check(715, 4);
+    await check(715, 4, ['--full']);
+
+    // A separate member on this same machine has no claim to the replay adjustment.
+    const other = await adminApiRequest({ ...admin, path: '/api/admin/members', method: 'POST', body: { name: 'Other' } });
+    await joinFamilyBoard(other.inviteUri, { home });
+    assert.equal(existsSync(basisPath), false);
+    session('new-member.db', [[now, 5]]);
+    await runCli(home, url, ['sync', '--no-probe']);
+    const otherHour = await server.db.get('SELECT input_tokens,steps FROM usage_buckets WHERE member_id=? AND bucket_hour_ms=?',
+      [other.member.id, Math.floor(now / HOUR_MS) * HOUR_MS]);
+    assert.deepEqual({ ...otherHour }, { input_tokens: 5, steps: 1 });
+    assert.equal(existsSync(basisPath), false, 'ordinary successful uploads have no recovery digest file');
+  });
+}
+
+test('unchanged retry removes scoped step evidence after a complete ACK', async t => {
+  const home = profile(t);
+  const key = 'a'.repeat(22);
+  const now = Date.now();
+  const hourMs = Math.floor(now / HOUR_MS) * HOUR_MS;
+  const bucket = { hourMs, source: 'cli', model: 'fixture', steps: 2, inputTokens: 20, outputTokens: 0, cacheReadTokens: 0, thinkingTokens: 0, estUsd: 0 };
+  const cfg = { url: 'https://board.test', token: 'fixture', memberId: 'member' };
+  const payload = { buckets: [bucket], deviceId: 'device', account: { status: 'unbound' } };
+  const scan = { visitCountedSteps(visit) {
+    const entry = { ts: now, model: 'fixture', source: 'cli', input: 10 };
+    visit(entry, null, null, key);
+    visit(entry, null, null, key);
+  } };
+  const options = { home, cfg, payload, scan, nextSyncedHashes: diffSyncBuckets([bucket]).nextSyncedHashes };
+  const basisPath = join(clientConfigDir(home), 'replay-totals.json');
+  await assert.rejects(pushClientSync({ ...options, fetchFn: async () => new Response('', { status: 426 }) }));
+  const records = Object.values(JSON.parse(readFileSync(basisPath)).buckets);
+  assert.deepEqual(records[0].rows[key], [2, 10, 0, 0, 0]);
+  await pushClientSync({ ...options, fetchFn: async () => Response.json({ ok: true, acceptedBuckets: 1 }) });
+  assert.equal(existsSync(basisPath), false);
+});

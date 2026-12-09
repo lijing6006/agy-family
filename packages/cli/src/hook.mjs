@@ -4,6 +4,7 @@
 //   and optionally shows a gentle non-blocking reminder if the member is over their agreed cap.
 // - Stop hook: triggers a detached, throttled background delta sync right after each turn.
 
+import { manualRecoveryGuide } from '../../core/src/version-recovery.mjs';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -30,7 +31,7 @@ import {
 import { readHostsRegistry, resolveHostEntry, savedBoardCredentials } from './host.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
 import { cancelPendingSync, wakePendingSync, withClientSyncLock } from './pending-sync.mjs';
-import { assertCurrentClient, clientConfigDir, joinFamilyBoard, maybeRefreshSyncBinding, pushClientSync, readJsonSafe, writeJsonAtomic } from './client-state.mjs';
+import { assertCurrentClient, clientConfigDir, joinFamilyBoard, maybeRefreshSyncBinding, expiredUsageNotice, recoveryLimitNotice, pushClientSync, readJsonSafe, writeJsonAtomic } from './client-state.mjs';
 import {
   checkPreInvocationVersionReminder,
   formatInlineVersionNotice,
@@ -955,17 +956,11 @@ export async function handlePreInvocation(
         ? `\n\n🔒 **客户端锁定生效中**：${m.lock.source === 'manual' ? '管理员已手动锁定' : '已触发超额自动锁定'}${m.lock.reason ? `（${sanitizeMdInline(m.lock.reason, 120)}）` : ''}。`
         : '';
       return buildZeroTokenMarkdownResponse(
-        `✅ 同步完成（${cmd.fullSync ? '全量' : '增量'} \`${numSafe(res?.acceptedBuckets)}\` 桶）· **${sanitizeMdInline(m.name || cfg.memberName || '本人', 40)}**${acctSuffix} ${quotaDetail}${lockSuffix}${verSuffix}`,
+        `✅ 同步完成（${cmd.fullSync ? '全量' : '增量'} \`${numSafe(res?.acceptedBuckets)}\` 桶）· **${sanitizeMdInline(m.name || cfg.memberName || '本人', 40)}**${acctSuffix} ${quotaDetail}${lockSuffix}${verSuffix}${res?.expiredBucketCount ? '\n\n' + expiredUsageNotice(res.expiredBucketCount) : ''}${res?.lowerBoundBucketCount ? '\n\n' + recoveryLimitNotice(res.lowerBoundBucketCount) : ''}`,
       );
     } catch (err) {
       if (isVersionBlockedError(err)) {
-        const notice = formatInlineVersionNotice({
-          localVersion: HOOK_CLIENT_VERSION,
-          serverVersion: err?.serverVersion || '',
-          minClientVersion: err?.minClientVersion || '',
-          blockedByMinVersion: true,
-        });
-        if (notice) return buildZeroTokenMarkdownResponse(notice);
+        return buildZeroTokenMarkdownResponse(manualRecoveryGuide(err.minClientVersion));
       }
       return buildZeroTokenMarkdownResponse(`❌ 同步失败：${err?.message || err}`);
     }
@@ -998,7 +993,6 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
   const scanCachePath = join(dir, 'scan-cache.json');
   const syncedHashesPath = join(dir, 'synced-hashes.json');
   const accountLedgerPath = join(dir, 'account-ledger.json');
-  const lastPayloadPath = join(dir, 'last-payload.json');
   const lastResPath = join(dir, 'last-result.json');
 
   const deviceId = getOrCreateSharedDeviceId({ home, fallbackId: cfg.deviceId });
@@ -1007,7 +1001,7 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
   const prevHashes = readJsonSafe(syncedHashesPath);
   const prevLedger = readJsonSafe(accountLedgerPath);
 
-  const { payload, scan, nextSyncedHashes, nextAccountLedger } = await buildSyncPayload({
+  const { payload, scan, nextSyncedHashes, attributedHashes, nextAccountLedger } = await buildSyncPayload({
     deviceId,
     clientKind: 'cli',
     clientVersion: HOOK_CLIENT_VERSION,
@@ -1030,11 +1024,10 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
   if (nextAccountLedger) {
     writeJsonAtomic(accountLedgerPath, nextAccountLedger, 0o600);
   }
-  writeJsonAtomic(lastPayloadPath, payload, 0o600);
 
   let res;
   try {
-    res = await pushClientSync({ cfg, payload, nextSyncedHashes, home, fetchFn, assertCurrent: () => assertCurrentClient(cfg, home) });
+    res = await pushClientSync({ cfg, payload, nextSyncedHashes, attributedHashes, scan, home, fetchFn, assertCurrent: () => assertCurrentClient(cfg, home) });
   } catch (err) {
     if (isVersionBlockedError(err)) {
       recordVersionBlockResult({ home, err });
