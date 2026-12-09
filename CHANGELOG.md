@@ -2,6 +2,21 @@
 
 All notable changes to **agy-family** are documented in this file.
 
+## [0.6.55] - 2026-12-09
+
+### Added
+- **Per-device version update reminders, manual recovery guides & cross-window replay (#7, #8)** (`packages/server-core/src/version-reports.mjs`, `packages/server-core/src/ui/version-recovery.mjs`, `packages/core/src/version-recovery.mjs`, `packages/cli/src/client-state.mjs`, `packages/cli/src/replay-totals.mjs`, `packages/worker/migrations/0015_device_version_state.sql`):
+  - Added lightweight `device_version_state` tracking (including first-contact `426` blocks, concurrency-safe `block_revision`, and automatic recovery once a compliant full sync succeeds) with zero extra D1 reads/writes on ordinary steady-state syncs.
+  - Added per-member/admin-only update badges on the board, per-device version reports with collision-safe partial device suffixes, and one-click copy buttons for `agy-family update` and secret-free AI assistant recovery instructions.
+  - Added `updateRequired: true` on `426 CLIENT_VERSION_TOO_OLD` responses and consistent 4-step manual recovery guidance in CLI and `/family` hooks.
+  - Added locally scoped `pending-buckets.json`, step-digest union reconciliation (`replay-totals.json`), and 400-day horizon archival (`expired-buckets.json`) so usage blocked by `426` or interrupted mid-batch is recovered cleanly without double-counting or cross-account leakage; isolated `sync --dry-run` from local state writes.
+
+### Fixed
+- **Windows hidden PowerShell credential lookup (#9)** (`packages/core/src/cloud-quota.mjs`):
+  - Passed `windowsHide: platform === 'win32'` to `readAntigravitySystemCredentialSecret` so background quota refreshes on Windows no longer flash a transient PowerShell console window.
+- **0015 historical migration & recovery UI polish** (`packages/worker/migrations/0015_device_version_state.sql`, `packages/server-core/src/schema.mjs`, `packages/server-core/src/ui/version-recovery.mjs`):
+  - Preserved newer post-block successful sync records during historical `version.blocked` backfill, prevented `"0 devices need updating"` summaries when only recovered devices remain, guarded null `observedAt` timestamps, and styled recovery copy buttons cleanly.
+
 ## [0.6.54] - 2026-12-08
 
 ### Added

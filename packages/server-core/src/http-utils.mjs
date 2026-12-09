@@ -3,7 +3,7 @@
 
 import { sha256Hex } from './crypto.mjs';
 
-export const SERVER_VERSION = '0.6.54';
+export const SERVER_VERSION = '0.6.55';
 export const MAX_DEVICES_PER_MEMBER = 8;
 export const MAX_TOKENS_PER_BUCKET = 500_000_000;
 export const MAX_STEPS_PER_BUCKET = 50_000;
